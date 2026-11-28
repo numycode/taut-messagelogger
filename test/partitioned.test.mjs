@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, start, edit } from "./fixture.mjs";
+import { fixture, start, edit, shown } from "./fixture.mjs";
 import { ScopedStorage, blobFixture } from "./taut-storage.mjs";
 
 async function tab(t, blob, namespace = "partitioned") {
@@ -183,8 +183,10 @@ test("fresh deletion cannot restamp inherited hidden edits", async (t) => {
   const restarted = await tab(t, blob, "hidden-delete");
   const entry = restarted.plugin.entries.get("C:1");
   assert.equal(entry?.deleted, true);
-  assert.equal(entry.message.text, "fresh deletion");
-  assert.equal(entry.edits, undefined);
+  // The locally observed body outranks the delete's previous_message.
+  assert.equal(entry.message.text, "new");
+  assert.deepEqual(shown(entry.edits), []);
+  assert.equal(entry.edits.length, 1);
 });
 
 test("normal preview retention evicts durable oldest after restore and bucket sync", async (t) => {
@@ -603,12 +605,12 @@ for (const failure of ["second-bucket", "final-index"])
       );
       const savedNewKeys = ["C:2", "C:3"].filter((k) => durable[k]);
       if (action === "accept") assert.equal(durable["C:1"], undefined);
-      else assert.equal(durable["C:1"].edits, undefined);
+      else assert.deepEqual(shown(durable["C:1"].edits), []);
       crash(f);
       const restarted = await tab(t, blob, "entry-crash-" + failure + action);
       assert.equal(restarted.plugin.entries.has("C:1"), action === "hide");
       if (action === "hide") {
-        assert.equal(restarted.plugin.entries.get("C:1").edits, undefined);
+        assert.deepEqual(shown(restarted.plugin.entries.get("C:1").edits), []);
         assert.equal(
           restarted.plugin.entries.get("C:1").message.text,
           "deleted original",
@@ -630,7 +632,8 @@ for (const failure of ["second-bucket", "final-index"])
       await restarted.plugin.saved.refresh();
       if (action === "accept")
         assert.equal(restarted.plugin.saved.get()["C:1"], undefined);
-      else assert.equal(restarted.plugin.saved.get()["C:1"].edits, undefined);
+      else
+        assert.deepEqual(shown(restarted.plugin.saved.get()["C:1"].edits), []);
     });
   }
 

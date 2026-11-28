@@ -1,4 +1,4 @@
-/*! MessageLogger — modified Slick port, 2026-10-10. GPL-3.0-only.
+/*! MessageLogger — modified Slick port, 2026-10-10, updated 2026-11-28. GPL-3.0-only.
  * Original: Slick contributors https://github.com/3kh0/slick
  * No warranty. See LICENSE and PROVENANCE.md. */
 // Listens at the RTM router, puts deleted messages back through
@@ -12,8 +12,50 @@ import {
   type RtmEvent,
   type SlackMessage,
 } from "$taut";
+import { diffWordsWithSpace } from "diff";
+/*! Bundled jsdiff (npm "diff", https://github.com/kpdecker/jsdiff):
+ * BSD 3-Clause License
+ *
+ * Copyright (c) 2009-2015, Kevin Decker <kpdecker@gmail.com>
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright notice, this
+ *    list of conditions and the following disclaimer.
+ *
+ * 2. Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *
+ * 3. Neither the name of the copyright holder nor the names of its
+ *    contributors may be used to endorse or promote products derived from
+ *    this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+ * SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+ * CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
 
-type StoredEdit = { oldText: string; newText: string };
+type StoredEdit = { oldText: string; newText: string; hidden?: boolean };
+const visibleEdits = (edits: StoredEdit[] | undefined): StoredEdit[] =>
+  edits?.filter((edit) => !edit.hidden) ?? [];
+const withEditsHidden = (
+  edits: StoredEdit[] | undefined,
+  hidden: boolean,
+): StoredEdit[] | undefined =>
+  edits?.map(({ hidden: _, ...edit }) =>
+    hidden ? { ...edit, hidden: true } : edit,
+  );
+// Matches by text only, so stored hidden flags survive a stale tab's merge.
 function mergeEdits(stored: StoredEdit[], live: StoredEdit[]): StoredEdit[] {
   const same = (a: StoredEdit, b: StoredEdit) =>
     a.oldText === b.oldText && a.newText === b.newText;
@@ -73,10 +115,9 @@ function afterDismissal(
   const barrier = state.keys[key];
   if (generation <= state.floor || generation < (barrier?.accept ?? 0))
     return undefined;
-  if (generation <= state.hideFloor || generation < (barrier?.hide ?? 0)) {
-    if (!entry.deleted) return undefined;
-    return { ...entry, edits: undefined };
-  }
+  // Hiding is reversible: older edits stay stored, flagged hidden.
+  if (generation <= state.hideFloor || generation < (barrier?.hide ?? 0))
+    return { ...entry, edits: withEditsHidden(entry.edits, true) };
   return entry;
 }
 
@@ -95,6 +136,50 @@ type ActionsMenuProps = {
 
 type MenuProps = { children?: React.ReactNode };
 
+type MenuRowProps = {
+  rowKey: string;
+  label: string;
+  click: () => void;
+  close?: (event?: unknown) => void;
+};
+
+/**
+ * Mimics Slack's `MenuItem` markup; the classes are the contract. Slack has no `:hover` rule for menu
+ * rows; it toggles `--highlighted` classes as the pointer or keyboard roves. Injected rows live outside
+ * that machinery, so they toggle the same classes themselves.
+ */
+function MenuRow({ rowKey, label, click, close }: MenuRowProps) {
+  const React = globalThis.React;
+  const [highlighted, setHighlighted] = React.useState(false);
+  const on = () => setHighlighted(true);
+  const off = () => setHighlighted(false);
+  return React.createElement(
+    "div",
+    {
+      className: `c-menu_item__li${highlighted ? " c-menu_item__li--highlighted" : ""}`,
+      role: "presentation",
+    },
+    React.createElement(
+      "button",
+      {
+        type: "button",
+        role: "menuitem",
+        className: `c-menu_item__button${highlighted ? " c-menu_item__button--highlighted" : ""}`,
+        "data-qa": rowKey,
+        onMouseEnter: on,
+        onMouseLeave: off,
+        onFocus: on,
+        onBlur: off,
+        onClick: () => {
+          click();
+          close?.();
+        },
+      },
+      React.createElement("div", { className: "c-menu_item__label" }, label),
+    ),
+  );
+}
+
 type ApiRequest = { method?: string; args?: { channel?: string; ts?: string } };
 type ApiThunk = (...args: unknown[]) => unknown;
 
@@ -105,8 +190,88 @@ const ROW_COMPONENTS = [
   "ThreadReplyGeneric",
 ] as const;
 
-function decode(value: string): string {
-  return value
+const ANCHOR_EVENT_TYPES = new Set(["anchor", "anchor_poll"]);
+
+const escapeText = (text: string) =>
+  text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function blockText(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return;
+  const node = value as Record<string, unknown>;
+  switch (node.type) {
+    case "text":
+    case "plain_text":
+      return typeof node.text === "string" ? escapeText(node.text) : undefined;
+    case "mrkdwn":
+      return typeof node.text === "string" ? node.text : undefined;
+    case "link":
+      return typeof node.text === "string"
+        ? escapeText(node.text)
+        : typeof node.url === "string"
+          ? escapeText(node.url)
+          : "";
+    case "user":
+      return typeof node.user_id === "string" ? `<@${node.user_id}>` : "";
+    case "channel":
+      return typeof node.channel_id === "string" ? `<#${node.channel_id}>` : "";
+    case "emoji":
+      return typeof node.name === "string" ? `:${node.name}:` : "";
+    case "broadcast":
+      return typeof node.range === "string" ? `<!${node.range}>` : "";
+    case "usergroup":
+      return typeof node.usergroup_id === "string"
+        ? `<!subteam^${node.usergroup_id}>`
+        : "";
+    case "date":
+      return typeof node.fallback === "string"
+        ? escapeText(node.fallback)
+        : undefined;
+    case "section":
+    case "header": {
+      const parts = [
+        node.text,
+        ...(Array.isArray(node.fields) ? node.fields : []),
+      ]
+        .map(blockText)
+        .filter((text) => text !== undefined);
+      return parts.length ? parts.join("\n") : undefined;
+    }
+    case "rich_text":
+    case "rich_text_section":
+    case "rich_text_list":
+    case "rich_text_quote":
+    case "rich_text_preformatted": {
+      if (!Array.isArray(node.elements)) return;
+      const parts = node.elements
+        .map(blockText)
+        .filter((text) => text !== undefined);
+      return parts.length
+        ? parts.join(
+            node.type === "rich_text" || node.type === "rich_text_list"
+              ? "\n"
+              : "",
+          )
+        : undefined;
+    }
+    default:
+      return;
+  }
+}
+
+/** The text Slack renders from `blocks`, which can differ from the `text` fallback. */
+function blocksText(message: SlackMessage): string | undefined {
+  if (!Array.isArray(message.blocks)) return;
+  const parts = message.blocks
+    .map(blockText)
+    .filter((text) => text !== undefined);
+  return parts.length ? parts.join("\n") : undefined;
+}
+
+function messageText(msg: SlackMessage | undefined): string {
+  if (!msg) return "";
+  const text =
+    blocksText(msg) ?? (typeof msg.text === "string" ? msg.text : "");
+  return text
     .replace(/<([^>|]+)\|([^>]+)>/g, "$2")
     .replace(/<([^>]+)>/g, "$1")
     .replace(
@@ -116,16 +281,54 @@ function decode(value: string): string {
     .trim();
 }
 
-function messageText(msg: SlackMessage | undefined): string {
-  if (!msg) return "";
-  return typeof msg.text === "string" ? decode(msg.text) : "";
+function hasContent(message: SlackMessage | undefined): boolean {
+  return (
+    !!message &&
+    (typeof message.text === "string" || blocksText(message) !== undefined)
+  );
+}
+
+/** Deleted replies still count toward their logged parent's thread summary. */
+function withLoggedReplies(messages: SlackMessage[]): SlackMessage[] {
+  const replies = new Map<string, SlackMessage[]>();
+  for (const message of messages) {
+    if (!message.thread_ts || message.thread_ts === message.ts) continue;
+    const key = `${message.channel}:${message.thread_ts}`;
+    const group = replies.get(key) ?? [];
+    group.push(message);
+    replies.set(key, group);
+  }
+  return messages.map((message) => {
+    const group = replies.get(`${message.channel}:${message.ts}`);
+    if (!group?.length) return message;
+    const users = [
+      ...new Set([
+        ...(Array.isArray(message.reply_users) ? message.reply_users : []),
+        ...group.map((reply) => reply.user).filter(Boolean),
+      ]),
+    ];
+    return {
+      ...message,
+      thread_ts: message.ts,
+      reply_count: Math.max(Number(message.reply_count) || 0, group.length),
+      reply_users: users,
+      reply_users_count: Math.max(
+        Number(message.reply_users_count) || 0,
+        users.length,
+      ),
+      latest_reply: [message.latest_reply, ...group.map((reply) => reply.ts)]
+        .filter(Boolean)
+        .toSorted()
+        .at(-1),
+    };
+  });
 }
 
 function channelOf(event: RtmEvent, msg?: SlackMessage): string {
-  if (typeof msg?.channel === "string" && msg.channel) return msg.channel;
   if (typeof event.channel === "string" && event.channel) return event.channel;
   if (typeof event.channel_id === "string" && event.channel_id)
     return event.channel_id;
+  if (typeof msg?.channel === "string" && msg.channel) return msg.channel;
   return "";
 }
 
@@ -597,17 +800,39 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
       "Hide edits from meta anon vote (display only; history stays stored)",
       { label: "Hide edits from meta anon vote" },
     ),
+    editDisplay: opt.select(
+      [
+        { value: "diff", label: "Green and red diff" },
+        { value: "original", label: "Strikethrough original" },
+      ],
+      "diff",
+      "How previous edits should look",
+    ),
+    collapseEdits: opt(
+      true,
+      "Show one change from the original for messages edited more than once. Click it to see every edit.",
+      { label: "Collapse edit history" },
+    ),
     ignoreSelf: opt(false, "Skip your edits and deletions"),
-    ignoreEditsFrom: opt("", "Comma-separated app, user or bot IDs"),
+    ignoreEditsFrom: opt(
+      "",
+      "Skip edits and deletes from these comma-separated app, user or bot IDs (e.g. A08GT3TM7A4)",
+      { label: "Ignore messages from" },
+    ),
+    allowBotEditsFrom: opt(
+      "",
+      "Log edits from these comma-separated bot or app IDs (e.g. A08GT3TM7A4). Bot edits are hidden by default.",
+      { label: "Show bot edits from" },
+    ),
     ignoreAnchors: opt.select(
       ["off", "lax", "strict"],
-      "off",
-      "Skip anchored bot deletions",
+      "strict",
+      "Skip deletions of bot-sent (anchored) messages",
     ),
   };
   private team = "";
   private saved: any;
-  private dismiss = new Map<string, "hide" | "accept">();
+  private dismiss = new Map<string, "hide" | "show" | "accept">();
   private stopped = false;
   private imageController = new AbortController();
   private imageSaved: any;
@@ -693,8 +918,10 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
   private rowTimer: ReturnType<typeof setTimeout> | null = null;
   private seenRow = false;
   private images: ImageArchive | null = null;
+  private readonly expanded = new Set<string>();
 
   private readonly EditContext = React.createContext<{
+    id: string;
     ts: string;
     edits: StoredEdit[];
     blocks: boolean;
@@ -876,11 +1103,22 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     const channel = channelOf(event, event as SlackMessage);
     const ts = tsOf(event, event as SlackMessage);
     if (!channel || !ts) return;
+    const key = this.key(channel, ts);
+    if (isDeleteEvent(event)) return;
+    // A deleted body is final, but a preview dropped by a full queue may retry.
+    if (this.entries.get(key)?.deleted) {
+      this.captureImages(key, event as SlackMessage, true);
+      return;
+    }
+    // Re-insert so the cap evicts least recently observed; copy so trim can't touch Slack's object.
+    this.recent.delete(key);
     this.recent.set(
-      this.key(channel, ts),
-      trim({ ...(event as SlackMessage), channel, ts }),
+      key,
+      JSON.parse(
+        JSON.stringify(trim({ ...(event as SlackMessage), channel, ts })),
+      ),
     );
-    this.captureImages(this.key(channel, ts), event as SlackMessage);
+    this.captureImages(key, event as SlackMessage);
     while (this.recent.size > RECENT_CAP) {
       const first = this.recent.keys().next().value;
       if (first === undefined) break;
@@ -929,10 +1167,13 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     channel: string,
     ts: string,
   ): SlackMessage | undefined {
+    // The locally observed body wins: a sender can craft previous_message.
+    const raw = this.api.messages.getRawMessage(channel, ts);
     return (
-      this.previousOf(event) ??
       this.recent.get(this.key(channel, ts)) ??
-      this.api.messages.getRawMessage(channel, ts)
+      (raw && !isDeleteEvent({ message: raw } as RtmEvent) ? raw : undefined) ??
+      this.entries.get(this.key(channel, ts))?.message ??
+      this.previousOf(event)
     );
   }
 
@@ -941,44 +1182,78 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     return typeof id === "string" ? id : undefined;
   }
 
-  private skipSelf(user: string | undefined): boolean {
-    if (!this.config.ignoreSelf || !user) return false;
+  private isSelf(user: string | undefined): boolean {
     const me = this.currentUserId();
-    return !!me && me === user;
+    return !!user && !!me && me === user;
+  }
+
+  private skipSelf(user: string | undefined): boolean {
+    return !!this.config.ignoreSelf && this.isSelf(user);
   }
 
   private skipAnchor(msg: SlackMessage | undefined): boolean {
-    if (!msg) return false;
-    switch (this.config.ignoreAnchors) {
-      case "lax":
-        return !!msg.app_id;
-      case "strict":
-        return (
-          (msg.metadata as { event_type?: string } | undefined)?.event_type ===
-            "anchor" && !!msg.app_id
-        );
-      default:
-        return false;
-    }
+    const mode = this.config.ignoreAnchors;
+    if (!msg || mode === "off") return false;
+    if (!(
+      msg.app_id ||
+      msg.bot_profile?.app_id ||
+      this.api.messages.getMessageBotId(msg)
+    ))
+      return false;
+    if (mode === "lax") return true;
+    const eventType = (msg.metadata as { event_type?: string } | undefined)
+      ?.event_type;
+    return (
+      (!!eventType && ANCHOR_EVENT_TYPES.has(eventType)) ||
+      (Array.isArray(msg.pinned_to) && msg.pinned_to.length > 0)
+    );
   }
 
-  private skipEditsFrom(...messages: (SlackMessage | undefined)[]): boolean {
-    const ignored = new Set(
-      (this.config.ignoreEditsFrom ?? "")
+  private senderIds(value: string | undefined): Set<string> {
+    return new Set(
+      (value ?? "")
         .split(",")
         .map((id: string) => id.trim())
         .filter(Boolean),
     );
+  }
+
+  private senderIdsIn(msg: SlackMessage | undefined): string[] {
+    return [
+      msg?.user,
+      msg?.app_id,
+      msg?.bot_id,
+      msg?.bot_profile?.app_id,
+      msg?.bot_profile?.user_id,
+      msg?.bot_profile?.id,
+    ].filter((id): id is string => typeof id === "string" && !!id);
+  }
+
+  private skipIgnored(...messages: (SlackMessage | undefined)[]): boolean {
+    const ignored = this.senderIds(this.config.ignoreEditsFrom);
     if (!ignored.size) return false;
     return messages.some((msg) =>
-      [
-        msg?.user,
-        msg?.app_id,
-        msg?.bot_id,
-        msg?.bot_profile?.app_id,
-        msg?.bot_profile?.user_id,
-        msg?.bot_profile?.id,
-      ].some((id) => !!id && ignored.has(id)),
+      this.senderIdsIn(msg).some((id) => ignored.has(id)),
+    );
+  }
+
+  /** Bot edits are skipped unless a sender is listed in `allowBotEditsFrom`. */
+  private skipBotEdit(...messages: (SlackMessage | undefined)[]): boolean {
+    if (
+      !messages.some(
+        (msg) =>
+          !!(
+            msg?.bot_id ||
+            msg?.bot_profile ||
+            msg?.app_id ||
+            msg?.display_as_bot
+          ),
+      )
+    )
+      return false;
+    const allowed = this.senderIds(this.config.allowBotEditsFrom);
+    return !messages.some((msg) =>
+      this.senderIdsIn(msg).some((id) => allowed.has(id)),
     );
   }
 
@@ -992,6 +1267,7 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     const user = userOf(original ?? previous, event);
     if (this.skipAnchor(original ?? previous)) return;
     if (this.skipSelf(user)) return;
+    if (this.skipIgnored(original, previous, event as SlackMessage)) return;
 
     const key = this.key(channel, ts);
     const state = dismissalState(this.saved.get());
@@ -1029,23 +1305,32 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     const channel = channelOf(event, next ?? previous);
     const ts = tsOf(event, next ?? previous);
     if (!channel || !ts) return;
-    const original = this.original(event, channel, ts);
-    const user = userOf(next ?? original ?? previous, event);
-    if (this.skipSelf(user)) return;
-    if (this.skipEditsFrom(next, previous, original, event as SlackMessage))
-      return;
-    if (next) this.captureImages(this.key(channel, ts), next);
-
+    const local = this.original(event, channel, ts);
+    const user = userOf(next ?? local ?? previous, event);
+    // Your own previous_message is trustworthy and may predate this tab.
+    const original =
+      this.isSelf(user) && hasContent(previous) ? previous : local;
+    // Metadata-only events must not erase the locally observed body.
     if (next)
-      this.recent.set(this.key(channel, ts), trim({ ...next, channel, ts }));
-    while (this.recent.size > RECENT_CAP)
-      this.recent.delete(this.recent.keys().next().value!);
-    const oldText = (messageText(previous) || messageText(original)).slice(
-      0,
-      MAX_EDIT_TEXT,
-    );
+      this.remember({
+        ...(!hasContent(next)
+          ? {
+              ...original,
+              ...next,
+              text: original?.text,
+              blocks: original?.blocks,
+            }
+          : next),
+        channel,
+        ts,
+      } as RtmEvent);
+    if (this.skipSelf(user)) return;
+    if (this.skipIgnored(next, original, event as SlackMessage)) return;
+    if (this.skipBotEdit(next, original, previous)) return;
+    const oldText = messageText(original).slice(0, MAX_EDIT_TEXT);
     const newText = messageText(next).slice(0, MAX_EDIT_TEXT);
-    if (!oldText || oldText === newText) return;
+    if (!hasContent(original) || !hasContent(next) || oldText === newText)
+      return;
 
     const key = this.key(channel, ts);
     const state = dismissalState(this.saved.get());
@@ -1066,6 +1351,8 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
       channel,
       ts,
       user: existing?.user || user,
+      // Lets a later delete restore the body even after a reload.
+      message: this.recent.get(key) ?? existing?.message,
       edits,
       generation: state.clock,
       at: existing?.at ?? Date.now(),
@@ -1124,21 +1411,44 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
             for (const { key, entry: captured, dismiss } of batch) {
               if (dismiss) {
                 state.clock++;
-                state.keys[key] = {
-                  ...state.keys[key],
-                  [dismiss]: state.clock,
-                };
+                if (dismiss === "show") {
+                  // Showing lifts this key's hide barrier; the new generation clears hideFloor.
+                  const { hide: _, ...rest } = state.keys[key] ?? {};
+                  if (Object.keys(rest).length) state.keys[key] = rest;
+                  else delete state.keys[key];
+                } else
+                  state.keys[key] = {
+                    ...state.keys[key],
+                    [dismiss]: state.clock,
+                  };
               }
-              const entry = captured && afterDismissal(captured, key, previous);
+              const entry =
+                captured &&
+                (dismiss === "show"
+                  ? { ...captured, generation: state.clock }
+                  : afterDismissal(captured, key, previous));
               if (captured && !entry && dismiss !== "accept") continue;
               if (dismiss === "accept" || !entry) {
                 delete next[key];
                 continue;
               }
-              if (dismiss === "hide") {
-                const latest = next[key] ? mergeEntry(next[key], entry) : entry;
-                if (latest.deleted) next[key] = { ...latest, edits: undefined };
-                else delete next[key];
+              if (dismiss === "hide" || dismiss === "show") {
+                const stored = next[key] && {
+                  ...next[key],
+                  edits: Array.isArray(next[key].edits) ? next[key].edits : [],
+                };
+                const latest = stored ? mergeEntry(stored, entry) : entry;
+                const edits = stored
+                  ? mergeEdits(stored.edits, entry.edits ?? [])
+                  : entry.edits;
+                next[key] = {
+                  ...latest,
+                  ...(dismiss === "show" ? { generation: state.clock } : {}),
+                  edits: withEditsHidden(
+                    edits?.length ? edits : undefined,
+                    dismiss === "hide",
+                  ),
+                };
                 continue;
               }
               const oldEdits = Array.isArray(next[key]?.edits)
@@ -1196,7 +1506,7 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
         continue;
       out.push(entry.message);
     }
-    return out;
+    return withLoggedReplies(out);
   }
 
   private loggedThread(channel?: string, threadTs?: string): SlackMessage[] {
@@ -1214,10 +1524,10 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
         continue;
       if (entry.message.thread_ts === threadTs) replies.push(entry.message);
     }
-    return [
+    return withLoggedReplies([
       parent.message,
       ...replies.toSorted((a, b) => String(a.ts).localeCompare(String(b.ts))),
-    ];
+    ]);
   }
 
   private patchReplies() {
@@ -1263,10 +1573,8 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     if (!ts) return;
     const channel =
       (typeof msg?.channel === "string" && msg.channel) || channelId;
-    if (channel) {
-      const hit = this.entries.get(this.key(channel, ts));
-      if (hit) return hit;
-    }
+    // Stored keys are always canonical, so a miss with a known channel is final.
+    if (channel) return this.entries.get(this.key(channel, ts));
     let found: LogEntry | undefined;
     for (const entry of this.entries.values()) {
       if (entry.ts !== ts) continue;
@@ -1287,7 +1595,11 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
       .taut-message-logger-edited-original { display: block; padding: 4px 20px 0 0; opacity: .62; white-space: pre-wrap; word-break: break-word; }
       .taut-message-logger-edited-original-line { display: block; }
       .taut-message-logger-edited-original s { text-decoration: line-through; }
+      .taut-message-logger-edit-removed { color: #f27b9f; background: rgba(224, 30, 90, .25); text-decoration: line-through; }
+      .taut-message-logger-edit-added { color: #75d9a5; background: rgba(46, 160, 100, .25); }
       .taut-message-logger-edited-marker { margin-left: 4px; font-size: .85em; opacity: .72; }
+      button.taut-message-logger-edited-marker { padding: 0; border: 0; background: none; color: inherit; font: inherit; font-size: .85em; cursor: pointer; }
+      button.taut-message-logger-edited-marker:hover, button.taut-message-logger-edited-marker:focus-visible { opacity: 1; text-decoration: underline; }
       .taut-message-logger-images { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0; }
       .taut-message-logger-image { display: block; max-width: 100%; width: fit-content; }
       .taut-message-logger-image img { display: block; max-width: min(360px, 100%); max-height: 300px; object-fit: contain; filter: grayscale(1); }
@@ -1387,7 +1699,10 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
           return React.createElement(
             React.Fragment,
             null,
-            this.editHistory(edit.edits),
+            React.createElement(this.EditHistory, {
+              id: edit.id,
+              edits: edit.edits,
+            }),
             React.createElement(Original, props),
           );
         },
@@ -1412,15 +1727,20 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     React.useEffect(() => {
       const channel =
         (typeof msg?.channel === "string" && msg.channel) || props.channelId;
+      // Rendered history protects later deletes even without an RTM arrival.
       if (msg?.ts && channel && !entry?.deleted)
-        this.captureImages(this.key(channel, msg.ts), msg);
+        this.remember({
+          ...(this.api.messages.getRawMessage(channel, msg.ts) ?? msg),
+          channel,
+          ts: msg.ts,
+        } as RtmEvent);
     }, [msg, props.channelId, entry?.deleted]);
     this.seenRow = true;
     const edits =
       this.config.hideEditsFromU08FP1HKKFZ &&
       (msg?.user || entry?.message?.user || entry?.user) === "U08FP1HKKFZ"
         ? undefined
-        : entry?.edits;
+        : visibleEdits(entry?.edits);
     if (!entry || (!entry.deleted && !edits?.length))
       return React.createElement(Original, props);
 
@@ -1490,6 +1810,7 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
       this.EditContext.Provider,
       {
         value: {
+          id: this.key(entry.channel, entry.ts),
           ts: msg.ts,
           edits,
           blocks: Array.isArray(msg.blocks) && msg.blocks.length > 0,
@@ -1517,12 +1838,21 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
               ? this.entries.get(this.key(channelId, ts))
               : undefined;
           if (!entry) return [];
+          const shown = visibleEdits(entry.edits).length;
           return [
-            entry.edits?.length
+            shown
               ? this.menuRow(
                   "taut_message_logger_hide_edits",
                   "Hide edit history",
-                  () => this.hideEdits(entry),
+                  () => this.hideEdits(entry, true),
+                  onTriggerClose,
+                )
+              : null,
+            shown < (entry.edits?.length ?? 0)
+              ? this.menuRow(
+                  "taut_message_logger_show_edits",
+                  "Show edit history",
+                  () => this.hideEdits(entry, false),
                   onTriggerClose,
                 )
               : null,
@@ -1557,42 +1887,30 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     });
   }
 
-  /** Slack's `MenuItem` isn't addressable by name, so this mimics its markup; the classes are the contract. */
   private menuRow(
     key: string,
     label: string,
     click: () => void,
     close?: (event?: unknown) => void,
   ) {
-    const React = globalThis.React;
-    return React.createElement(
-      "div",
-      { key, className: "c-menu_item__li", role: "presentation" },
-      React.createElement(
-        "button",
-        {
-          type: "button",
-          role: "menuitem",
-          className: "c-menu_item__button",
-          "data-qa": key,
-          onClick: () => {
-            click();
-            close?.();
-          },
-        },
-        React.createElement("div", { className: "c-menu_item__label" }, label),
-      ),
-    );
+    return globalThis.React.createElement(MenuRow, {
+      key,
+      rowKey: key,
+      label,
+      click,
+      close,
+    });
   }
 
-  private hideEdits(entry: LogEntry) {
+  private hideEdits(entry: LogEntry, hidden = true) {
     const key = this.key(entry.channel, entry.ts);
-    this.dismiss.set(key, "hide");
+    this.dismiss.set(key, hidden ? "hide" : "show");
     const current = this.entries.get(key);
     if (!current) return;
-    if (current.deleted)
-      this.entries.set(key, { ...current, edits: undefined });
-    else this.entries.delete(key);
+    this.entries.set(key, {
+      ...current,
+      edits: withEditsHidden(current.edits, hidden),
+    });
     this.dirty.set(key, this.entries.get(key));
     this.persist();
     this.repaint();
@@ -1605,22 +1923,82 @@ export default class MessageLogger extends TautPlugin<typeof MessageLogger> {
     this.repaint();
   }
 
-  private editHistory(edits: StoredEdit[]) {
+  private readonly EditHistory = ({
+    id,
+    edits,
+  }: {
+    id: string;
+    edits: StoredEdit[];
+  }) => {
     const React = globalThis.React;
+    const [expanded, setExpanded] = React.useState(() => this.expanded.has(id));
+    const toggle = (event: { stopPropagation(): void }) => {
+      event.stopPropagation();
+      if (expanded) this.expanded.delete(id);
+      else this.expanded.add(id);
+      setExpanded(!expanded);
+    };
+    const marker = (label: string, onClick?: typeof toggle) =>
+      React.createElement(
+        onClick ? "button" : "span",
+        onClick
+          ? {
+              type: "button",
+              className: "taut-message-logger-edited-marker",
+              onClick,
+              "aria-expanded": expanded,
+            }
+          : { className: "taut-message-logger-edited-marker" },
+        label,
+      );
+    const collapsible = this.config.collapseEdits && edits.length > 1;
+    const lines =
+      collapsible && !expanded
+        ? [{ oldText: edits[0].oldText, newText: edits.at(-1)!.newText }]
+        : edits;
     return React.createElement(
       "span",
       { className: "taut-message-logger-edited-original" },
-      edits.map((edit, index) =>
+      lines.map((edit, index) =>
         React.createElement(
           "span",
           { className: "taut-message-logger-edited-original-line", key: index },
-          React.createElement("s", null, edit.oldText || "(empty message)"),
-          React.createElement(
-            "span",
-            { className: "taut-message-logger-edited-marker" },
-            "(edited)",
-          ),
+          this.editLine(edit),
+          collapsible && !expanded
+            ? marker(`(${edits.length} edits)`, toggle)
+            : marker("(edited)"),
+          collapsible && expanded && index === lines.length - 1
+            ? marker("(collapse)", toggle)
+            : null,
         ),
+      ),
+    );
+  };
+
+  private editLine(edit: StoredEdit) {
+    const React = globalThis.React;
+    if (this.config.editDisplay === "original")
+      return React.createElement("s", null, edit.oldText || "(empty message)");
+    // Past maxEditLength the diff gives up; show the whole change instead.
+    return (
+      diffWordsWithSpace(edit.oldText, edit.newText, {
+        maxEditLength: 500,
+      }) ?? [
+        { value: edit.oldText, removed: true },
+        { value: edit.newText, added: true },
+      ]
+    ).map((part, i) =>
+      React.createElement(
+        "span",
+        {
+          key: i,
+          className: part.added
+            ? "taut-message-logger-edit-added"
+            : part.removed
+              ? "taut-message-logger-edit-removed"
+              : undefined,
+        },
+        part.value,
       ),
     );
   }
@@ -1653,6 +2031,8 @@ function trim(message: SlackMessage): SlackMessage {
   if (weigh(message) <= MAX_MESSAGE_BYTES) return message;
   for (const field of HEAVY_FIELDS) {
     if (!(field in message)) continue;
+    // Blocks are what Slack renders; keep their text when dropping them.
+    if (field === "blocks") message.text = blocksText(message) ?? message.text;
     delete (message as Record<string, unknown>)[field];
     if (weigh(message) <= MAX_MESSAGE_BYTES) return message;
   }
@@ -1794,9 +2174,13 @@ function safeImageURL(value: string): boolean {
       !u.username &&
       !u.password &&
       (!u.port || u.port === "443") &&
-      ["files.slack.com", "slack-files.com", "a.slack-edge.com"].includes(
-        u.hostname,
-      )
+      [
+        "files.slack.com",
+        "files-origin.slack.com",
+        "files.slack-edge.com",
+        "slack-files.com",
+        "a.slack-edge.com",
+      ].includes(u.hostname)
     );
   } catch {
     return false;
@@ -2001,8 +2385,13 @@ class ImageArchive {
     this.retained = new Set(keys());
     for (const [key, images] of stored) {
       const id = key.slice(PREFIX.length);
-      if (!this.retained.has(id) || !validImages(images)) this.remove(id);
-      else if (!this.archived.has(id)) this.archived.set(id, images);
+      if (!this.retained.has(id)) this.remove(id);
+      else if (!this.archived.has(id)) {
+        // A download may have persisted a valid replacement while this older
+        // snapshot was being loaded and parsed.
+        if (!validImages(images)) this.remove(id);
+        else this.archived.set(id, images);
+      }
     }
     this.cap();
     this.changed();

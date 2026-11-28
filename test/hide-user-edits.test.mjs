@@ -84,8 +84,7 @@ test("target edit display is reversible without changing capture, storage or del
     )({ msg });
     return {
       history: nodes(body).some(
-        (node) =>
-          node.props?.className === "taut-message-logger-edited-original",
+        (node) => node.type === instance.plugin.EditHistory,
       ),
       edited: nodes(row).some((node) =>
         node.props?.className?.includes("taut-message-logger-edited"),

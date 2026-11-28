@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, start, edit } from "./fixture.mjs";
+import { fixture, start, edit, shown } from "./fixture.mjs";
 import { ScopedStorage, blobFixture, readEntries } from "./taut-storage.mjs";
 
 const deletion = {
@@ -9,6 +9,14 @@ const deletion = {
   deleted_ts: "1",
   previous_message: { ts: "1", text: "new" },
 };
+// The observed body outranks deletion metadata, so a new source arrives as an edit.
+const replaceFile = (f, file) =>
+  f.events.get("*")({
+    type: "message",
+    subtype: "message_changed",
+    channel: "C",
+    message: { ts: "1", text: "old", files: [file] },
+  });
 async function tab(t, blob, namespace = "release-fixes") {
   const f = fixture();
   f.api.storage = new ScopedStorage(blob, namespace, f.controller.signal);
@@ -120,15 +128,12 @@ for (const metadata of ["replacement", "omitted", "unresolved"]) {
     releases.get("https://files.slack.com/A")("data:image/png;base64,QQ==");
     await new Promise((r) => setTimeout(r, 0));
     assert.equal(f.plugin.images.recent.get("C:1")[0].fileId, "A");
+    if (metadata === "replacement") replaceFile(f, file("B"));
     f.events.get("*")({
       ...deletion,
       previous_message: {
         ...deletion.previous_message,
-        ...(metadata === "replacement"
-          ? { files: [file("B")] }
-          : metadata === "unresolved"
-            ? { files: ["MISSING"] }
-            : {}),
+        ...(metadata === "unresolved" ? { files: ["MISSING"] } : {}),
       },
     });
     if (metadata === "replacement") {
@@ -187,10 +192,8 @@ test("completed preview replacement queues behind saturated downloads", async (t
   await new Promise((r) => setTimeout(r, 0));
   for (let i = 0; i < 8; i++) send("busy" + i, "busy" + i);
   assert.equal(active, 8);
-  f.events.get("*")({
-    ...deletion,
-    previous_message: { ...deletion.previous_message, files: [file("B")] },
-  });
+  replaceFile(f, file("B"));
+  f.events.get("*")(deletion);
   assert.equal(f.plugin.images.get("C:1").length, 0);
   assert.equal(releases.has("https://files.slack.com/B"), false);
   await f.plugin.flush();
@@ -248,15 +251,12 @@ for (const metadata of ["replacement", "omitted", "unresolved", "removed"]) {
         ...edit(),
         message: { ts: "1", text: "new", files: [] },
       });
+    if (metadata === "replacement") replaceFile(f, file("B"));
     const event = {
       ...deletion,
       previous_message: {
         ...deletion.previous_message,
-        ...(metadata === "replacement"
-          ? { files: [file("B")] }
-          : metadata === "unresolved"
-            ? { files: ["MISSING"] }
-            : {}),
+        ...(metadata === "unresolved" ? { files: ["MISSING"] } : {}),
       },
     };
     f.events.get("*")(event);
@@ -414,7 +414,7 @@ for (const action of ["accept", "hide"]) {
     await b.plugin.flush();
     await a.plugin.saved.refresh();
     assert.equal(a.api.inject().length, action === "accept" ? 0 : 1);
-    assert.equal(a.plugin.entries.get("C:1")?.edits, undefined);
+    assert.deepEqual(shown(a.plugin.entries.get("C:1")?.edits), []);
     await a.plugin.flush();
     release("data:image/png;base64,aGVsbG8=");
     await new Promise((r) => setTimeout(r, 0));
@@ -422,7 +422,7 @@ for (const action of ["accept", "hide"]) {
     await b.plugin.saved.refresh();
     const disk = await readEntries(blob);
     assert.equal(disk["C:1"]?.deleted, action === "accept" ? undefined : true);
-    assert.equal(disk["C:1"]?.edits, undefined);
+    assert.deepEqual(shown(disk["C:1"]?.edits), []);
     if (action === "accept") {
       assert.equal(a.plugin.images.get("C:1").length, 0);
       assert.equal(
@@ -440,9 +440,9 @@ for (const action of ["accept", "hide"]) {
     );
     restart.events.get("*")(edit("1", "C", "new", "legitimate"));
     await restart.plugin.flush();
-    assert.equal(restart.plugin.entries.get("C:1").edits.length, 1);
+    assert.equal(shown(restart.plugin.entries.get("C:1").edits).length, 1);
     assert.equal(
-      restart.plugin.entries.get("C:1").edits[0].newText,
+      shown(restart.plugin.entries.get("C:1").edits)[0].newText,
       "legitimate",
     );
   });
@@ -467,7 +467,7 @@ for (const action of ["accept", "hide"]) {
     await a.plugin.flush();
     const disk = await readEntries(blob);
     assert.equal(disk["C:1"]?.deleted, action === "accept" ? undefined : true);
-    assert.equal(disk["C:1"]?.edits, undefined);
+    assert.deepEqual(shown(disk["C:1"]?.edits), []);
     assert.equal(disk["C:unrelated"].edits.length, 1);
   });
 }
@@ -491,10 +491,12 @@ for (const action of ["hide", "accept"]) {
     a.events.get("*")(edit("1", "C", "new", "fresh"));
     await a.plugin.flush();
     const disk = await readEntries(blob);
-    assert.deepEqual(disk["C:1"].edits, [{ oldText: "new", newText: "fresh" }]);
+    assert.deepEqual(shown(disk["C:1"].edits), [
+      { oldText: "new", newText: "fresh" },
+    ]);
     assert.equal(disk["C:1"].deleted, action === "hide" ? true : undefined);
     const restart = await tab(t, blob);
-    assert.equal(restart.plugin.entries.get("C:1").edits.length, 1);
+    assert.equal(shown(restart.plugin.entries.get("C:1").edits).length, 1);
     assert.equal(restart.api.inject().length, action === "hide" ? 1 : 0);
   });
 }
@@ -538,11 +540,12 @@ test("dismissal compaction bounds metadata and fences retired captures", async (
   assert.equal(state.floor, -1);
   assert.equal(state.hideFloor, 1);
   await a.plugin.flush();
-  assert.equal((await readEntries(blob))["C:0"], undefined);
+  // Hidden, not discarded: the retired capture can't resurface its edit.
+  assert.deepEqual(shown((await readEntries(blob))["C:0"]?.edits), []);
   const restart = await tab(t, blob);
   restart.events.get("*")(edit("0", "C", "new", "fresh"));
   await restart.plugin.flush();
-  assert.equal(restart.plugin.entries.get("C:0").edits.length, 1);
+  assert.equal(shown(restart.plugin.entries.get("C:0").edits).length, 1);
 });
 
 test("hide barrier compaction preserves a delayed deletion", async (t) => {
@@ -551,20 +554,22 @@ test("hide barrier compaction preserves a delayed deletion", async (t) => {
     b = await tab(t, blob);
   a.plugin.unsubscribe();
   a.events.get("*")(edit("0"));
-  a.events.get("*")({
-    ...deletion,
-    deleted_ts: "0",
-    previous_message: { ts: "0", text: "keep" },
-  });
   for (let i = 0; i < 1001; i++) {
     b.events.get("*")(edit(String(i)));
     b.plugin.hideEdits(b.plugin.entries.get("C:" + i));
   }
   await b.plugin.flush();
+  // Hidden entries stay stored and count toward the cap, so delete after them
+  // to keep C:0 from being the oldest of 1,001.
+  a.events.get("*")({
+    ...deletion,
+    deleted_ts: "0",
+    previous_message: { ts: "0", text: "keep" },
+  });
   await a.plugin.flush();
   const disk = await readEntries(blob);
   assert.equal(disk["C:0"]?.deleted, true);
-  assert.equal(disk["C:0"].edits, undefined);
+  assert.deepEqual(shown(disk["C:0"].edits), []);
 });
 
 for (const persistedEdit of [false, true]) {
@@ -578,10 +583,10 @@ for (const persistedEdit of [false, true]) {
     await a.plugin.flush();
     const disk = await readEntries(blob);
     assert.equal(disk["C:1"]?.deleted, true);
-    assert.equal(disk["C:1"].edits, undefined);
+    assert.deepEqual(shown(disk["C:1"].edits), []);
     assert.equal(a.api.inject()[0]?.text, "new");
     const restart = await tab(t, blob);
     assert.equal(restart.api.inject()[0]?.text, "new");
-    assert.equal(restart.plugin.entries.get("C:1").edits, undefined);
+    assert.deepEqual(shown(restart.plugin.entries.get("C:1").edits), []);
   });
 }

@@ -21,5 +21,8 @@
   },
   "overrides": {
     "dompurify": "3.4.16"
+  },
+  "dependencies": {
+    "diff": "^9.0.0"
   }
 }

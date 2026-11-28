@@ -10,6 +10,7 @@ export function fixture(shared = new Map(), team = "TTEST") {
     useMemo: (f) => f(),
     useEffect: (f) => f(),
     useContext: () => [],
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
   };
   const Base = class {
     constructor(api, config) {
@@ -62,7 +63,12 @@ export function fixture(shared = new Map(), team = "TTEST") {
     rtm: { on: (k, f) => events.set(k, f) },
     setStyle() {},
     patchComponent: (k, f) => patches.set(k, f),
-    messages: { getRawMessage() {}, injectMessages: (f) => (api.inject = f) },
+    messages: {
+      getRawMessage() {},
+      // Mirrors Taut's app/slack/messages.ts getMessageBotId.
+      getMessageBotId: (m) => m?.bot_id ?? m?.bot_profile?.id ?? m?.taut_bot_id,
+      injectMessages: (f) => (api.inject = f),
+    },
     redux: {
       getRawState: () => ({
         selfTeamIds: { teamId: team },
@@ -136,3 +142,6 @@ export const edit = (
   previous_message: { ts, user: "ME", text: oldText },
   message: { ts, user: "ME", text: newText },
 });
+// Hidden edits stay stored; only the shown ones render.
+export const shown = (edits) =>
+  Array.from(edits ?? []).filter((e) => !e.hidden);

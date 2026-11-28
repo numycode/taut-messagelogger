@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, start, edit } from "./fixture.mjs";
+import { fixture, start, edit, shown } from "./fixture.mjs";
 import { ScopedStorage, blobFixture, readEntries } from "./taut-storage.mjs";
 test("actual Taut locked stores preserve concurrent plugin updates and broadcast dismissal", async (t) => {
   const blob = blobFixture();
@@ -36,12 +36,10 @@ test("actual Taut locked stores preserve concurrent plugin updates and broadcast
   b.plugin.hideEdits(b.plugin.entries.get("C:1"));
   await b.plugin.flush();
   await a.plugin.saved.refresh();
-  assert.equal(a.plugin.entries.has("C:1"), false);
+  assert.deepEqual(shown(a.plugin.entries.get("C:1").edits), []);
   const disk = await readEntries(blob);
-  assert.equal(
-    Object.keys(disk).filter((key) => key !== "__dismissals").length,
-    1,
-  );
+  assert.deepEqual(shown(disk["C:1"].edits), []);
+  assert.equal(disk["C:1"].edits.length, 1);
   assert.equal(disk.__dismissals.clock, 1);
   assert.equal(disk["C:2"].edits[0].oldText, "old");
 });

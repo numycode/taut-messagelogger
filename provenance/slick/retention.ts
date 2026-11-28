@@ -2,6 +2,7 @@
 // produced ~1000 entries/day, and single entries reached 127 KB.
 
 import type { SlackMessage } from '$slick';
+import { blocksText } from './content.ts';
 
 export const MAX_ENTRIES = 1000;
 export const MAX_EDITS_PER_MESSAGE = 20;
@@ -9,6 +10,13 @@ export const MAX_EDIT_TEXT = 4000;
 /** Messages are stored whole (to be injected back), so blocks can make them large. */
 export const MAX_MESSAGE_BYTES = 32 * 1024;
 export const DAY_MS = 24 * 60 * 60 * 1000;
+
+export type Edit = { oldText: string; newText: string; hidden?: boolean };
+
+export const visibleEdits = (edits: Edit[] | undefined): Edit[] => edits?.filter((edit) => !edit.hidden) ?? [];
+
+export const withEditsHidden = (edits: Edit[] | undefined, hidden: boolean): Edit[] | undefined =>
+  edits?.map(({ hidden: _, ...edit }) => (hidden ? { ...edit, hidden: true } : edit));
 
 const HEAVY_FIELDS = ['blocks', 'attachments', 'files', 'metadata'] as const;
 
@@ -28,6 +36,7 @@ export function trim(message: SlackMessage): SlackMessage {
   if (weigh(message) <= MAX_MESSAGE_BYTES) return message;
   for (const field of HEAVY_FIELDS) {
     if (!(field in message)) continue;
+    if (field === 'blocks') message.text = blocksText(message) ?? message.text;
     delete (message as Record<string, unknown>)[field];
     if (weigh(message) <= MAX_MESSAGE_BYTES) return message;
   }
@@ -69,7 +78,7 @@ export function evictable(entries: Iterable<[string, { at?: number }]>, retentio
  * on write would leave oversized entries until the message was edited again.
  * Returns whether it changed, so the caller persists it.
  */
-export function normalize(entry: { message?: SlackMessage; edits?: { oldText: string; newText: string }[] }): boolean {
+export function normalize(entry: { message?: SlackMessage; edits?: Edit[] }): boolean {
   let changed = false;
 
   if (entry.edits && entry.edits.length > MAX_EDITS_PER_MESSAGE) {
@@ -96,8 +105,9 @@ type Mergeable = {
   at: number;
   user?: string;
   deleted?: boolean;
+  evaded?: boolean;
   message?: SlackMessage;
-  edits?: { oldText: string; newText: string }[];
+  edits?: Edit[];
 };
 
 export function mergeEntry<T extends Mergeable>(stored: T, live: T): T {
@@ -107,6 +117,7 @@ export function mergeEntry<T extends Mergeable>(stored: T, live: T): T {
     ...live,
     user: live.user || stored.user,
     deleted: live.deleted || stored.deleted,
+    ...(live.evaded || stored.evaded ? { evaded: true } : {}),
     message: live.message ?? stored.message,
     edits: edits.length ? edits : undefined,
     at: live.deleted && !stored.deleted ? live.at : Math.min(stored.at, live.at),

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fixture, start, edit } from "./fixture.mjs";
+import { fixture, start, edit, shown } from "./fixture.mjs";
 test("captures generic message subtype edit, self, bot, DM and thread events without exclusions", async () => {
   const f = await start();
   for (const c of ["C", "D"]) f.events.get("*")(edit("1", c));
@@ -63,25 +63,62 @@ test("delete injects original payload, inline history is strikethrough, dismiss 
     f.controller.abort();
     await f.plugin.stop();
   });
-  f.events.get("*")(edit());
+  const threaded = (e) => ({
+    ...e,
+    message: { ...e.message, thread_ts: "root" },
+  });
+  f.events.get("*")(threaded(edit()));
+  f.events.get("*")(threaded(edit("1", "C", "new", "new words")));
   f.events.get("*")({
     type: "message_deleted",
     channel: "C",
     deleted_ts: "1",
-    previous_message: { ts: "1", text: "new", thread_ts: "root" },
+    // A crafted previous_message cannot replace the observed body.
+    previous_message: { ts: "1", text: "forged" },
   });
   await f.plugin.flush();
-  assert.equal(f.api.inject()[0].text, "new");
+  assert.equal(f.api.inject()[0].text, "new words");
   assert.equal(f.api.inject()[0].thread_ts, "root");
-  const history = f.plugin.editHistory(f.plugin.entries.get("C:1").edits);
-  assert.equal(history.children[0][0].children[0].type, "s");
-  assert.equal(history.children[0][0].children[1].children[0], "(edited)");
+  const edits = f.plugin.entries.get("C:1").edits;
+  const history = (es) =>
+    f.plugin.EditHistory({ id: "C:1", edits: es }).children[0];
+  const text = (n) =>
+    typeof n === "string"
+      ? n
+      : (n?.children ?? []).flat(Infinity).map(text).join("");
+  // Collapsed by default: one line from the original to the latest text.
+  const collapsed = history(edits);
+  assert.equal(collapsed.length, 1);
+  assert.equal(text(collapsed[0].children[1]), "(2 edits)");
+  assert.equal(collapsed[0].children[1].type, "button");
+  const diff = collapsed[0].children[0];
+  assert.deepEqual(
+    Array.from(diff, (part) => [part.props.className ?? "", text(part)]),
+    [
+      ["taut-message-logger-edit-removed", "old"],
+      ["taut-message-logger-edit-added", "new words"],
+    ],
+  );
+  f.plugin.config.collapseEdits = false;
+  assert.equal(history(edits).length, 2);
+  f.plugin.config.editDisplay = "original";
+  const original = history(edits)[1];
+  assert.equal(original.children[0].type, "s");
+  assert.equal(text(original.children[0]), "new");
+  assert.equal(text(original.children[1]), "(edited)");
   assert.match(f.plugin.css(), /#e01e5a/);
   f.plugin.config.deletedStyle = "opacity";
   assert.match(f.plugin.css(), /0.5/);
   f.plugin.hideEdits(f.plugin.entries.get("C:1"));
   await f.plugin.flush();
-  assert.equal(f.plugin.entries.get("C:1").edits, undefined);
+  assert.deepEqual(shown(f.plugin.entries.get("C:1").edits), []);
+  const shownAgain = await start(fixture(f.shared));
+  shownAgain.plugin.hideEdits(shownAgain.plugin.entries.get("C:1"), false);
+  await shownAgain.plugin.flush();
+  shownAgain.controller.abort();
+  await shownAgain.plugin.stop();
+  await f.plugin.saved.refresh();
+  assert.equal(shown(f.plugin.entries.get("C:1").edits).length, 2);
   f.plugin.acceptDelete(f.plugin.entries.get("C:1"));
   await f.plugin.flush();
   assert.equal(f.api.inject().length, 0);
@@ -247,6 +284,8 @@ test("host allowlist never requests private or arbitrary URLs and fetch omits au
     "https://files.slack.com:444/a",
     "http://files.slack.com/a",
     "https://files.slack.com/a",
+    "https://files-origin.slack.com/a",
+    "https://files.slack-edge.com/a",
   ].entries()) {
     f.events.get("*")({
       type: "message",
@@ -256,7 +295,10 @@ test("host allowlist never requests private or arbitrary URLs and fetch omits au
     });
   }
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(requests.length, 1);
+  assert.deepEqual(
+    requests.map((r) => new URL(r.url).hostname),
+    ["files.slack.com", "files-origin.slack.com", "files.slack-edge.com"],
+  );
   assert.equal(requests[0].options.credentials, "omit");
   assert.equal(requests[0].options.redirect, "error");
   assert.equal(requests[0].options.referrerPolicy, "no-referrer");
@@ -368,14 +410,21 @@ test("bots, threaded DM deletes, tombstones and configurable sender exclusions",
     thread_ts: "9",
   };
   f.events.get("*")(bot);
-  f.events.get("*")({
+  const botEdit = {
     type: "message",
     subtype: "message_changed",
     channel: "D",
     previous_message: bot,
     message: { ...bot, text: "edited" },
-  });
+  };
+  // Bot edits are skipped unless the sender is allowed.
+  f.events.get("*")(botEdit);
+  assert.equal(f.plugin.entries.has("D:10"), false);
+  f.plugin.config.allowBotEditsFrom = "APP";
+  // The skipped edit still advanced the observed body to "edited".
+  f.events.get("*")({ ...botEdit, message: { ...bot, text: "edited twice" } });
   assert.equal(f.plugin.entries.get("D:10").edits.length, 1);
+  assert.equal(f.plugin.entries.get("D:10").edits[0].oldText, "edited");
   f.events.get("*")({
     type: "message_changed",
     channel: "D",
@@ -395,6 +444,31 @@ test("bots, threaded DM deletes, tombstones and configurable sender exclusions",
     message: { ...bot, ts: "11", text: "skip" },
   });
   assert.equal(f.plugin.entries.has("D:11"), false);
+  // Ignored senders' deletes are skipped too.
+  f.events.get("*")({
+    type: "message_deleted",
+    channel: "D",
+    deleted_ts: "13",
+    previous_message: { ...bot, ts: "13", app_id: undefined },
+  });
+  assert.equal(f.plugin.entries.has("D:13"), false);
+  f.plugin.config.ignoreEditsFrom = "";
+  // Strict (the default) skips pinned bot messages, not ordinary ones.
+  f.plugin.config.ignoreAnchors = "strict";
+  f.events.get("*")({
+    type: "message_deleted",
+    channel: "D",
+    deleted_ts: "14",
+    previous_message: { ...bot, ts: "14", app_id: undefined, pinned_to: ["D"] },
+  });
+  assert.equal(f.plugin.entries.has("D:14"), false);
+  f.events.get("*")({
+    type: "message_deleted",
+    channel: "D",
+    deleted_ts: "15",
+    previous_message: { ...bot, ts: "15" },
+  });
+  assert.equal(f.plugin.entries.get("D:15")?.deleted, true);
   f.plugin.config.ignoreAnchors = "lax";
   f.events.get("*")({
     type: "message_deleted",
@@ -533,4 +607,27 @@ test("router edit/delete categories without payload type or subtype are recogniz
     previous_message: { ts: "1", text: "new" },
   });
   assert.equal(f.plugin.entries.get("C:1").deleted, true);
+});
+
+test("deleted replies keep their purged parent's thread summary", async (t) => {
+  const f = await start();
+  t.after(async () => {
+    f.controller.abort();
+    await f.plugin.stop();
+  });
+  const del = (ts, extra = {}) =>
+    f.events.get("*")({
+      type: "message_deleted",
+      channel: "C",
+      deleted_ts: ts,
+      previous_message: { ts, user: "U1", text: ts, ...extra },
+    });
+  del("100", { reply_count: 0 });
+  del("101", { thread_ts: "100", user: "U2" });
+  del("102", { thread_ts: "100", user: "U3" });
+  const parent = Array.from(f.api.inject()).find((m) => m.ts === "100");
+  assert.equal(parent.thread_ts, "100");
+  assert.equal(parent.reply_count, 2);
+  assert.deepEqual(Array.from(parent.reply_users).sort(), ["U2", "U3"]);
+  assert.equal(parent.latest_reply, "102");
 });
