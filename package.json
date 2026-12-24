@@ -20,7 +20,7 @@
     "typescript": "5.9.3"
   },
   "overrides": {
-    "dompurify": "3.4.16"
+    "dompurify": "3.5.2"
   },
   "dependencies": {
     "diff": "^9.0.0"
